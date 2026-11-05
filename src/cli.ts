@@ -59,6 +59,8 @@ async function main(): Promise<void> {
   const config = readConfig();
   const provider = await createRaydiumClmmQuoteProvider({
     solanaRpcUrl: config.solanaRpcUrl,
+    // The token belongs to the endpoint in the environment: never send it to one given with --rpc.
+    rpcHeaders: getArg("--rpc") || !process.env.SOLANA_RPC_TOKEN ? undefined : { "x-token": process.env.SOLANA_RPC_TOKEN },
     poolIds: config.poolIds
   });
   const quote = await provider.fetchBaseInUiQuote({
@@ -83,6 +85,12 @@ async function main(): Promise<void> {
   console.log(`Slippage:    ${config.slippageBps} bps`);
   console.log(`Fee:         ${(quote.feeRate * 10_000).toFixed(2)} bps`);
   console.log(`Impact:      ${quote.priceImpactPct}%`);
+  if (quote.inputUiMultiplier !== "1" || quote.outputUiMultiplier !== "1") {
+    console.log(`UI scaling:  input x${quote.inputUiMultiplier}, output x${quote.outputUiMultiplier}`);
+  }
+  for (const pool of quote.skippedPools) {
+    console.log(`Skipped:     ${pool.poolId} (${pool.reason})`);
+  }
 }
 
 function getArg(name: string): string | undefined {

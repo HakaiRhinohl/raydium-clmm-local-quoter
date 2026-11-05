@@ -1,4 +1,4 @@
-import { Connection } from "@solana/web3.js";
+import { Connection, type EpochInfo } from "@solana/web3.js";
 import {
   PoolUtils,
   Raydium,
@@ -6,6 +6,8 @@ import {
 } from "@raydium-io/raydium-sdk-v2";
 import BN from "bn.js";
 import { fromBaseUnits, formatDecimal, toBaseUnits } from "./amounts.js";
+import { createEpochTracker } from "./epoch.js";
+import { activeUiMultiplier, fetchScaledUiConfigs, TOKEN_2022_PROGRAM_ID } from "./mint-scaling.js";
 import type {
   BaseInQuoteArgs,
   BaseInUiQuoteArgs,
@@ -13,7 +15,8 @@ import type {
   RaydiumClmmPoolSnapshot,
   RaydiumClmmQuote,
   RaydiumClmmQuoteProvider,
-  RaydiumClmmUiQuote
+  RaydiumClmmUiQuote,
+  SkippedPool
 } from "./types.js";
 
 export type {
@@ -23,9 +26,19 @@ export type {
   RaydiumClmmPoolSnapshot,
   RaydiumClmmQuote,
   RaydiumClmmQuoteProvider,
-  RaydiumClmmUiQuote
+  RaydiumClmmUiQuote,
+  SkippedPool
 } from "./types.js";
 export { fromBaseUnits, formatDecimal, toBaseUnits } from "./amounts.js";
+export { createLiveRaydiumClmmQuoteProvider, LiveStateError } from "./live/provider.js";
+export type {
+  CreateLiveProviderArgs,
+  LiveEvent,
+  LiveQuoteInfo,
+  LiveQuoteOptions,
+  LiveRaydiumClmmQuoteProvider,
+  LiveStatus
+} from "./live/provider.js";
 
 export async function createRaydiumClmmQuoteProvider(
   args: CreateRaydiumClmmQuoteProviderArgs
@@ -34,7 +47,8 @@ export async function createRaydiumClmmQuoteProvider(
     throw new Error("At least one Raydium CLMM pool id is required");
   }
 
-  const connection = args.connection ?? new Connection(requiredRpcUrl(args.solanaRpcUrl), "confirmed");
+  const connection =
+    args.connection ?? new Connection(requiredRpcUrl(args.solanaRpcUrl), { commitment: "confirmed", httpHeaders: args.rpcHeaders });
   const raydium = await Raydium.load({
     connection,
     owner: args.owner,
@@ -55,14 +69,24 @@ export async function createRaydiumClmmQuoteProvider(
     })
   );
 
+  const scaledUiConfigs = await fetchScaledUiConfigs(connection, token2022Mints(poolSnapshots));
+  const epochTracker = await createEpochTracker({
+    fetchEpochInfo: () => connection.getEpochInfo(),
+    onRefreshError: args.onEpochRefreshError
+  });
+
   const provider: RaydiumClmmQuoteProvider = {
     connection,
     raydium,
     poolSnapshots,
     getMintDecimals: (mint) => getMintInfo(poolSnapshots, mint).decimals,
+    getUiMultiplier: (mint) => {
+      getMintInfo(poolSnapshots, mint);
+      return activeUiMultiplier(scaledUiConfigs.get(mint), Date.now());
+    },
     fetchBaseInQuote: async (quoteArgs) =>
       quoteFromSnapshots({
-        raydium,
+        epochInfo: epochTracker.current(),
         poolSnapshots,
         ...quoteArgs,
         slippageBps: quoteArgs.slippageBps ?? 50
@@ -98,23 +122,29 @@ async function quoteUiFromSnapshots(args: {
   slippageBps: number;
 }): Promise<RaydiumClmmUiQuote> {
   const inputDecimals = args.provider.getMintDecimals(args.inputMint);
+  const inputUiMultiplier = args.provider.getUiMultiplier(args.inputMint);
+  const outputUiMultiplier = args.provider.getUiMultiplier(args.outputMint);
   const quote = await args.provider.fetchBaseInQuote({
     inputMint: args.inputMint,
     outputMint: args.outputMint,
-    amount: toBaseUnits(args.amountUi, inputDecimals),
+    amount: toBaseUnits(args.amountUi, inputDecimals, inputUiMultiplier),
     slippageBps: args.slippageBps
   });
+  const toOutputUi = (raw: bigint) =>
+    formatDecimal(fromBaseUnits(raw, quote.outputDecimals, outputUiMultiplier), quote.outputDecimals);
 
   return {
     ...quote,
-    inAmountUi: formatDecimal(fromBaseUnits(quote.inAmount, quote.inputDecimals)),
-    outAmountUi: formatDecimal(fromBaseUnits(quote.outAmount, quote.outputDecimals)),
-    minOutAmountUi: formatDecimal(fromBaseUnits(quote.minOutAmount, quote.outputDecimals))
+    inAmountUi: formatDecimal(fromBaseUnits(quote.inAmount, quote.inputDecimals, inputUiMultiplier), quote.inputDecimals),
+    outAmountUi: toOutputUi(quote.outAmount),
+    minOutAmountUi: toOutputUi(quote.minOutAmount),
+    inputUiMultiplier,
+    outputUiMultiplier
   };
 }
 
 async function quoteFromSnapshots(args: {
-  raydium: Raydium;
+  epochInfo: EpochInfo;
   poolSnapshots: RaydiumClmmPoolSnapshot[];
   inputMint: string;
   outputMint: string;
@@ -123,8 +153,8 @@ async function quoteFromSnapshots(args: {
 }): Promise<RaydiumClmmQuote> {
   const amountIn = new BN(args.amount.toString());
   const slippage = args.slippageBps / 10_000;
-  const epochInfo = await args.raydium.fetchEpochInfo();
   const quotes: RaydiumClmmQuote[] = [];
+  const skippedPools: SkippedPool[] = [];
 
   for (const snapshot of args.poolSnapshots) {
     const { poolInfo, computePoolInfo, tickData } = snapshot;
@@ -140,11 +170,14 @@ async function quoteFromSnapshots(args: {
         amountIn,
         tokenOut,
         slippage,
-        epochInfo,
+        epochInfo: args.epochInfo,
         catchLiquidityInsufficient: true
       });
 
-      if (!result.allTrade) continue;
+      if (!result.allTrade) {
+        skippedPools.push({ poolId: poolInfo.id, reason: "partial fill: not enough liquidity in loaded tick arrays" });
+        continue;
+      }
 
       const inputToken = baseIn ? poolInfo.mintA : poolInfo.mintB;
       const outputToken = baseIn ? poolInfo.mintB : poolInfo.mintA;
@@ -165,6 +198,7 @@ async function quoteFromSnapshots(args: {
         feeRate,
         priceImpactPct,
         remainingAccounts,
+        skippedPools,
         raw: {
           source: "raydium-sdk-v2-local-clmm",
           poolId: poolInfo.id,
@@ -182,7 +216,8 @@ async function quoteFromSnapshots(args: {
         }
       });
     } catch (error) {
-      throw new Error(`Raydium SDK local quote failed for ${poolInfo.id}: ${errorMessage(error)}`);
+      // One pool failing must not hide a quote another pool can fill; the caller sees it in skippedPools.
+      skippedPools.push({ poolId: poolInfo.id, reason: errorMessage(error) });
     }
   }
 
@@ -192,8 +227,9 @@ async function quoteFromSnapshots(args: {
   })[0];
 
   if (!best) {
+    const reasons = skippedPools.map((pool) => `${pool.poolId}: ${pool.reason}`).join("; ");
     throw new Error(
-      `Raydium SDK local quote unavailable for ${args.inputMint} -> ${args.outputMint}; no configured CLMM pool could fill ${args.amount.toString()} raw units`
+      `Raydium SDK local quote unavailable for ${args.inputMint} -> ${args.outputMint}; no configured CLMM pool could fill ${args.amount.toString()} raw units${reasons ? ` (${reasons})` : ""}`
     );
   }
 
@@ -207,6 +243,11 @@ function getMintInfo(poolSnapshots: RaydiumClmmPoolSnapshot[], mint: string): Ap
   }
 
   throw new Error(`Mint ${mint} is not present in the configured Raydium CLMM pools`);
+}
+
+function token2022Mints(poolSnapshots: RaydiumClmmPoolSnapshot[]): string[] {
+  const mints = poolSnapshots.flatMap(({ poolInfo }) => [poolInfo.mintA, poolInfo.mintB]);
+  return [...new Set(mints.filter((mint) => mint.programId === TOKEN_2022_PROGRAM_ID).map((mint) => mint.address))];
 }
 
 function requiredRpcUrl(value: string | undefined): string {

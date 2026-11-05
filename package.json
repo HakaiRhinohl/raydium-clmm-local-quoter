@@ -18,19 +18,29 @@
   "scripts": {
     "quote": "tsx src/cli.ts",
     "example:spyx": "tsx examples/quote-spyx.ts",
-    "build": "tsc",
-    "typecheck": "tsc --noEmit"
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test \"test/**/*.test.ts\"",
+    "fixture:record": "tsx scripts/record-fixture.ts",
+    "bench:compute": "tsx bench/compute.ts",
+    "bench:rpc": "tsx bench/rpc.ts",
+    "bench:freshness": "tsx bench/freshness.ts",
+    "bench:accuracy": "tsx bench/accuracy.ts",
+    "bench:live": "tsx bench/live.ts"
   },
   "dependencies": {
     "@raydium-io/raydium-sdk-v2": "^0.2.41-alpha",
     "@solana/web3.js": "^1.98.4",
     "bn.js": "^5.2.3",
     "decimal.js": "^10.4.3",
-    "dotenv": "^16.4.7"
+    "dotenv": "^16.4.7",
+    "ws": "^8.22.1"
   },
   "devDependencies": {
+    "@solana/spl-token": "^0.4.14",
     "@types/bn.js": "^5.2.0",
     "@types/node": "^22.10.2",
+    "@types/ws": "^8.18.2",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2"
   }
